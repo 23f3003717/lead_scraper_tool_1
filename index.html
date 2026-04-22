@@ -1,0 +1,1343 @@
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { 
+  Microscope, FileJson, Linkedin, ShieldCheck, Trash2, Download, 
+  Upload, Wand2, ChevronDown, Sparkles, Settings2, Cpu, Bot, Layers, 
+  Search, FileSpreadsheet, Database, Loader2, AlertTriangle, CheckCircle,
+  Copy, ArrowUpDown, ArrowUp, ArrowDown, Zap, X, Globe, Link
+} from 'lucide-react';
+
+// --- API ENGINE ---
+const API_KEY = ""; // Provided by execution environment
+const MODEL = "gemini-2.5-flash-preview-09-2025";
+
+async function callGeminiAPI(promptText, useSearch = false, systemInstruction = "") {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${API_KEY}`;
+  
+  const payload = {
+    contents: [{ parts: [{ text: promptText }] }],
+    systemInstruction: { parts: [{ text: systemInstruction || "You are an expert AI assistant." }] },
+    generationConfig: { responseMimeType: "application/json" }
+  };
+
+  if (useSearch) {
+    payload.tools = [{ google_search: {} }];
+  }
+
+  const delays = [1000, 2000, 4000, 8000, 16000];
+  let retries = 0;
+
+  while (retries <= 5) {
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      
+      if (!response.ok) throw new Error(`API Error: ${response.status}`);
+      
+      const result = await response.json();
+      const text = result.candidates?.[0]?.content?.parts?.[0]?.text;
+      
+      if (!text) throw new Error("No response generated");
+      
+      try {
+        return JSON.parse(text);
+      } catch (e) {
+        let cleanText = text.replace(/```json\n?/g, '').replace(/```\n?/g, '').trim();
+        return JSON.parse(cleanText);
+      }
+    } catch (error) {
+      if (retries === 5) throw error;
+      await new Promise(res => setTimeout(res, delays[retries]));
+      retries++;
+    }
+  }
+}
+
+// --- UTILS ---
+const parseCSV = (text) => {
+  const lines = text.split("\n").filter(l => l.trim());
+  if (lines.length < 2) return [];
+  
+  const parseLine = (line) => {
+    const result = [];
+    let cur = '';
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+      if (line[i] === '"') {
+        inQuotes = !inQuotes;
+      } else if (line[i] === ',' && !inQuotes) {
+        result.push(cur.trim());
+        cur = '';
+      } else {
+        cur += line[i];
+      }
+    }
+    result.push(cur.trim());
+    return result;
+  };
+
+  const headers = parseLine(lines[0]);
+  return lines.slice(1).map(line => {
+    const vals = parseLine(line);
+    let obj = {}; 
+    headers.forEach((h, i) => { 
+      obj[h] = (vals[i] || "").replace(/^"|"$/g, "").trim(); 
+    }); 
+    return obj;
+  });
+};
+
+const exportToFile = (data, filename, type = 'csv') => {
+  if (!data || !data.length) return;
+  
+  let content = '';
+  let mimeType = '';
+
+  if (type === 'json') {
+    content = JSON.stringify(data, null, 2);
+    mimeType = 'application/json';
+  } else {
+    let extractedKeys = new Set();
+    data.forEach(row => {
+      Object.keys(row).forEach(k => {
+        if (!k.startsWith('_') || ['_score', '_status', '_emailOk', '_issues'].includes(k)) {
+          extractedKeys.add(k);
+        }
+      });
+    });
+    const keys = Array.from(extractedKeys);
+
+    content = keys.map(k => `"${k.replace(/_/g,' ')}"`).join(',') + '\n';
+    
+    data.forEach(row => {
+      const values = keys.map(k => {
+        let val = row[k];
+        if (Array.isArray(val)) val = val.join(', ');
+        return `"${String(val || '').replace(/"/g, '""')}"`;
+      });
+      content += values.join(',') + '\n';
+    });
+    mimeType = 'text/csv;charset=utf-8;';
+  }
+  
+  const blob = new Blob([type === 'csv' ? new Uint8Array([0xEF, 0xBB, 0xBF]) : '', content], { type: mimeType });
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+};
+
+// --- MAIN COMPONENT ---
+export default function App() {
+  const [activeTab, setActiveTab] = useState('omni');
+  const [outputData, setOutputData] = useState([]);
+  const [status, setStatus] = useState('idle'); 
+  const [statusMsg, setStatusMsg] = useState('');
+  const [progressMsg, setProgressMsg] = useState('');
+
+  // Pro Features State
+  const [tableSearch, setTableSearch] = useState('');
+  const [sortConfig, setSortConfig] = useState({ key: null, direction: 'asc' });
+
+  // Omni State
+  const [omniPlatform, setOmniPlatform] = useState('site:linkedin.com/in/');
+  const [omniPlatformType, setOmniPlatformType] = useState('profile');
+  const [omniDomain, setOmniDomain] = useState('');
+  const [omniRole, setOmniRole] = useState('');
+  const [omniLoc, setOmniLoc] = useState('');
+  const [omniInc, setOmniInc] = useState('');
+  const [omniExc, setOmniExc] = useState('');
+  const [omniJobAd, setOmniJobAd] = useState('');
+  const [showAdv, setShowAdv] = useState(false);
+  const [showJobAd, setShowJobAd] = useState(false);
+  const [omniAdv, setOmniAdv] = useState({ filetype: '', inurl: '', intitle: '' });
+  const [generatedQuery, setGeneratedQuery] = useState('');
+
+  // Raw Data State
+  const [rawData, setRawData] = useState('');
+  const [rawSchema, setRawSchema] = useState('');
+
+  // Bulk URL Scraper State
+  const [urlsInput, setUrlsInput] = useState('');
+  const [urlSchema, setUrlSchema] = useState('');
+
+  // Verify State
+  const [verifyData, setVerifyData] = useState([]);
+  const fileInputRef = useRef(null);
+
+  // Pro On-Demand Cell AI Search State
+  const [loadingCells, setLoadingCells] = useState({});
+  const [cellPromptModal, setCellPromptModal] = useState(null);
+  const [bulkFillModal, setBulkFillModal] = useState(null);
+  const [isBulkFilling, setIsBulkFilling] = useState(false);
+
+  // --- PRO COMPUTED DATA (FAST FILTER/SORT) ---
+  const processedOutputData = useMemo(() => {
+    let processableData = [...outputData];
+
+    // 1. Fast Global Filter
+    if (tableSearch.trim() !== '') {
+      const lowerSearch = tableSearch.toLowerCase();
+      processableData = processableData.filter(row => 
+        Object.values(row).some(val => 
+          String(val).toLowerCase().includes(lowerSearch)
+        )
+      );
+    }
+
+    // 2. Pro Sorting
+    if (sortConfig.key) {
+      processableData.sort((a, b) => {
+        let aVal = a[sortConfig.key];
+        let bVal = b[sortConfig.key];
+
+        if (aVal === undefined || aVal === null) return 1;
+        if (bVal === undefined || bVal === null) return -1;
+        
+        if (typeof aVal === 'number' && typeof bVal === 'number') {
+          return sortConfig.direction === 'asc' ? aVal - bVal : bVal - aVal;
+        }
+
+        aVal = String(aVal).toLowerCase();
+        bVal = String(bVal).toLowerCase();
+
+        if (aVal < bVal) return sortConfig.direction === 'asc' ? -1 : 1;
+        if (aVal > bVal) return sortConfig.direction === 'asc' ? 1 : -1;
+        return 0;
+      });
+    }
+
+    return processableData;
+  }, [outputData, tableSearch, sortConfig]);
+
+
+  // --- HANDLERS ---
+  const handleClear = () => {
+    if (status === 'processing') return;
+    setOutputData([]);
+    setStatus('idle');
+    setGeneratedQuery('');
+    setRawData('');
+    setRawSchema('');
+    setUrlsInput('');
+    setUrlSchema('');
+    setVerifyData([]);
+    setOmniRole(''); setOmniLoc(''); setOmniInc(''); setOmniExc(''); setOmniDomain(''); setOmniJobAd('');
+    setTableSearch('');
+    setSortConfig({ key: null, direction: 'asc' });
+  };
+
+  const handleDownload = (format = 'csv') => {
+    let baseName = activeTab === 'omni' ? 'Omni_Categorized_Leads' : 
+                   activeTab === 'verify' ? 'AI_Verified_Leads' : 
+                   activeTab === 'url' ? 'Bulk_URL_Scrape' : 'AI_Structured_Data';
+    exportToFile(processedOutputData.length > 0 ? processedOutputData : outputData, `${baseName}.${format}`, format);
+  };
+
+  const handleSort = (key) => {
+    let direction = 'asc';
+    if (sortConfig.key === key && sortConfig.direction === 'asc') direction = 'desc';
+    setSortConfig({ key, direction });
+  };
+
+  const handleCopyQuery = () => {
+    navigator.clipboard.writeText(generatedQuery);
+    // Visual feedback could be added here (e.g., toast notification)
+  };
+
+  const handleAIFillCell = async (rowIdx, columnName, rowData, customInstructions) => {
+    setCellPromptModal(null); // Close the modal
+    setLoadingCells(prev => ({ ...prev, [`${rowIdx}-${columnName}`]: true }));
+    try {
+      const sysInstruct = `You are a specialized OSINT data retrieval bot. Use Google Search to find the specific missing piece of information. Return ONLY a JSON object with a single key "result" containing the string value. Keep the value concise. If you cannot find it, return {"result": "Not Found"}.`;
+      const prompt = `Instruction: ${customInstructions}\n\nContext Data for this entity:\n${JSON.stringify(rowData, null, 2)}`;
+      
+      const data = await callGeminiAPI(prompt, true, sysInstruct);
+      const resultVal = (data && data.result) ? data.result : 'Not Found';
+      
+      setOutputData(prev => {
+        const newData = [...prev];
+        newData[rowIdx] = { ...newData[rowIdx], [columnName]: resultVal };
+        return newData;
+      });
+    } catch (err) {
+      setOutputData(prev => {
+        const newData = [...prev];
+        newData[rowIdx] = { ...newData[rowIdx], [columnName]: 'Search Error' };
+        return newData;
+      });
+    } finally {
+      setLoadingCells(prev => ({ ...prev, [`${rowIdx}-${columnName}`]: false }));
+    }
+  };
+
+  const handleBulkFillColumn = async (columnName, instruction) => {
+    setBulkFillModal(null);
+    setIsBulkFilling(true);
+    
+    // Find all rows where this column is empty
+    const emptyRowIndices = [];
+    outputData.forEach((row, idx) => {
+      const val = row[columnName];
+      if (val === undefined || val === null || String(val).trim() === '' || val === '-') {
+        emptyRowIndices.push(idx);
+      }
+    });
+
+    if (emptyRowIndices.length === 0) {
+      setIsBulkFilling(false);
+      return;
+    }
+
+    // Set all target cells to loading state
+    const newLoading = { ...loadingCells };
+    emptyRowIndices.forEach(idx => newLoading[`${idx}-${columnName}`] = true);
+    setLoadingCells(newLoading);
+
+    // Process concurrently in chunks to avoid rate limits
+    const CONCURRENCY_LIMIT = 3; 
+    for (let i = 0; i < emptyRowIndices.length; i += CONCURRENCY_LIMIT) {
+      const promises = [];
+      for(let j = 0; j < CONCURRENCY_LIMIT && i + j < emptyRowIndices.length; j++) {
+        const rowIdx = emptyRowIndices[i+j];
+        const rowData = outputData[rowIdx];
+        
+        promises.push(
+          (async () => {
+            try {
+              const sysInstruct = `You are an OSINT bot. Use Google Search. Find the requested info. Return JSON: {"result": "string"}. If not found, return {"result": "Not Found"}. Keep it concise.`;
+              const prompt = `Instruction: ${instruction}\n\nContext Data for this entity:\n${JSON.stringify(rowData, null, 2)}`;
+              const data = await callGeminiAPI(prompt, true, sysInstruct);
+              const resultVal = (data && data.result) ? data.result : 'Not Found';
+              return { rowIdx, resultVal };
+            } catch(e) {
+              return { rowIdx, resultVal: 'Error' };
+            }
+          })()
+        );
+      }
+      
+      const results = await Promise.all(promises);
+      
+      setOutputData(prev => {
+        const newData = [...prev];
+        results.forEach(({rowIdx, resultVal}) => {
+          newData[rowIdx] = { ...newData[rowIdx], [columnName]: resultVal };
+        });
+        return newData;
+      });
+      
+      setLoadingCells(prev => {
+        const updated = {...prev};
+        results.forEach(({rowIdx}) => delete updated[`${rowIdx}-${columnName}`]);
+        return updated;
+      });
+    }
+    
+    setIsBulkFilling(false);
+  };
+
+  // --- ACTIONS ---
+  const handleParseJobAd = async () => {
+    if (!omniJobAd.trim()) return;
+    setStatus('processing');
+    setProgressMsg('Analyzing text criteria...');
+    
+    try {
+      const sysInstruct = "Extract B2B lead generation criteria. Return JSON object with strictly these keys: role, location, include, exclude. If missing, leave empty strings.";
+      const prompt = `Source Text:\n${omniJobAd}\n\nMap to:\n- role: Primary target title/role.\n- location: Location.\n- include: Mandatory keywords/skills.\n- exclude: Negative keywords to avoid.`;
+      
+      const result = await callGeminiAPI(prompt, false, sysInstruct);
+      if (result) {
+        setOmniRole(result.role || '');
+        setOmniLoc(result.location || '');
+        setOmniInc(result.include || '');
+        setOmniExc(result.exclude || '');
+      }
+      setStatus('idle');
+    } catch (err) {
+      setStatus('error');
+      setStatusMsg('Failed to parse text. Please try again.');
+    }
+  };
+
+  const handleGenerateQuery = async () => {
+    if (!omniRole.trim() && !omniInc.trim() && !omniAdv.inurl.trim() && !omniAdv.intitle.trim() && !omniAdv.filetype.trim()) {
+      setStatus('error');
+      setStatusMsg('Please enter at least one target role, keyword, or advanced parameter.');
+      return;
+    }
+
+    setStatus('processing');
+    setProgressMsg('Generating optimized Boolean query...');
+
+    let baseConstraint = omniPlatform;
+    if (omniPlatformType === 'custom') {
+      if (!omniDomain.trim()) {
+        setStatus('error'); setStatusMsg('Please enter a custom domain.'); return;
+      }
+      baseConstraint = `site:${omniDomain.trim()}`;
+    } else if (omniPlatformType === 'global') {
+      baseConstraint = ""; 
+    } else if (omniPlatformType === 'auto-niche') {
+      baseConstraint = `[AI INSTRUCTION: Identify top platforms for this niche and use site: operators]`;
+    } else if (omniPlatformType === 'mega') {
+      if (omniPlatform === 'ecommerce') baseConstraint = "(site:myshopify.com OR site:amazon.com OR site:etsy.com OR site:woocommerce.com)";
+      if (omniPlatform === 'freelance') baseConstraint = "(site:upwork.com OR site:fiverr.com OR site:freelancer.com OR site:toptal.com)";
+      if (omniPlatform === 'realestate') baseConstraint = "(site:zillow.com OR site:realtor.com OR site:redfin.com OR site:magicbricks.com)";
+    }
+
+    try {
+      const sysInstruct = `Build an advanced Google Boolean Search query. Return ONLY a JSON object with a single key "query".`;
+      const prompt = `Base: ${baseConstraint}\nTarget Role: ${omniRole}\nLocation: ${omniLoc}\nMust Include: ${omniInc}\nExclude: ${omniExc}\nFiletype: ${omniAdv.filetype}\nInURL: ${omniAdv.inurl}\nInTitle: ${omniAdv.intitle}\nCombine these constraints into a highly optimized Google search string using OR, AND, -, and "quotes".`;
+      
+      const result = await callGeminiAPI(prompt, false, sysInstruct);
+      if (result && result.query) {
+        setGeneratedQuery(result.query.trim().replace(/^"|"$/g, ''));
+        setStatus('idle');
+      } else {
+        throw new Error("Invalid response structure");
+      }
+    } catch (e) {
+      setStatus('error');
+      setStatusMsg("Failed to generate query.");
+    }
+  };
+
+  const handleProcessOmniScrape = async () => {
+    if (!generatedQuery.trim()) return;
+    setStatus('processing');
+    setProgressMsg('AI is searching Google and structuring results...');
+
+    try {
+      const sysInstruct = `Perform a live Google Search using the user's exact query. Extract ALL relevant businesses, profiles, or leads found in the search results.
+      Dynamically determine the most logical data schema based on the query intent.
+      Return a flat JSON ARRAY where each object represents a lead/entity using clean, descriptive keys (e.g., Name, Company, Title, LinkedIn, Description). Do not nest objects.`;
+      
+      const data = await callGeminiAPI(`Search Google for exactly this query: "${generatedQuery}". Extract all entities and return structured data.`, true, sysInstruct);
+      
+      if (data && Array.isArray(data) && data.length > 0) {
+        setOutputData(data);
+        setStatus('success');
+      } else {
+        throw new Error("No usable results found. Try refining the query.");
+      }
+    } catch (err) {
+      setStatus('error');
+      setStatusMsg(err.message || "Failed to scrape data. The query might be too restrictive.");
+    }
+  };
+
+  const handleProcessRawData = async () => {
+    if (!rawData.trim()) {
+      setStatus('error'); setStatusMsg("Please paste raw data to process."); return;
+    }
+    
+    setStatus('processing');
+    try {
+      const lines = rawData.split("\n").filter(l => l.trim().length > 0);
+      const CHUNK_SIZE = 100; // Increased chunk size for faster processing
+      const totalBatches = Math.ceil(lines.length / CHUNK_SIZE);
+      let allExtracted = [];
+      
+      const mandatoryFields = "Website, LinkedIn, Instagram, Facebook, Contact_Number";
+      const schemaInstruction = rawSchema.trim() 
+        ? `Extract EXACTLY these user-defined columns: ${rawSchema}, PLUS these mandatory columns: ${mandatoryFields}. If a field is missing, leave it as an empty string.` 
+        : `Determine the logical schema based on the text, but you MUST explicitly include these mandatory columns: ${mandatoryFields}. If missing, leave as empty string.`;
+
+      const sysInstruct = `You are an expert data structurer and deduplicator. Analyze the provided unstructured text. 
+      ${schemaInstruction}
+      
+      CRITICAL RULES:
+      1. CONSOLIDATE DATA: Never create repeated, redundant, or synonymous columns. If you find multiple phone numbers, emails, or links for one entity, combine them into their respective single fields separated by commas.
+      2. STRICT KEYS: Ensure every object uses consistent, exact keys for the mandatory fields ("Website", "LinkedIn", "Instagram", "Facebook", "Contact_Number").
+      3. REMOVE JUNK: Discard useless or completely repetitive columns to keep the dataset clean for analysis.
+      4. Extract distinct entities into a flat JSON ARRAY of objects. Do NOT use nested objects.`;
+
+      // PRO FAST ENGINE: Concurrent chunk processing (up to 3 parallel requests)
+      const CONCURRENCY_LIMIT = 3;
+      for (let i = 0; i < totalBatches; i += CONCURRENCY_LIMIT) {
+        const batchPromises = [];
+        for (let j = 0; j < CONCURRENCY_LIMIT && i + j < totalBatches; j++) {
+          const batchIndex = i + j;
+          const chunk = lines.slice(batchIndex * CHUNK_SIZE, (batchIndex + 1) * CHUNK_SIZE).join('\n');
+          
+          setProgressMsg(`Analyzing batches concurrently (${Math.min(i + CONCURRENCY_LIMIT, totalBatches)} of ${totalBatches})...`);
+          
+          batchPromises.push(
+            callGeminiAPI(`Extract and automatically structure all records from this text:\n\n${chunk}`, false, sysInstruct)
+              .catch(err => { console.warn(`Batch ${batchIndex + 1} failed.`, err); return []; })
+          );
+        }
+        
+        const results = await Promise.all(batchPromises);
+        results.forEach(data => {
+          if (data && Array.isArray(data)) allExtracted.push(...data);
+          else if (data && typeof data === 'object') allExtracted.push(data);
+        });
+      }
+      
+      if (allExtracted.length > 0) { 
+        setOutputData(allExtracted); 
+        setStatus('success'); 
+      } else {
+        throw new Error("No records could be extracted from the provided data.");
+      }
+    } catch (err) {
+      setStatus('error');
+      setStatusMsg("Failed to process data. Data might be too abstract or malformed.");
+    }
+  };
+
+  const handleProcessUrls = async () => {
+    if (!urlsInput.trim()) {
+       setStatus('error'); setStatusMsg("Please enter at least one URL."); return;
+    }
+    setStatus('processing');
+
+    try {
+      // Split by newline or comma, clean whitespace, and filter empty strings
+      const urls = urlsInput.split(/[\n,]+/).map(u => u.trim()).filter(u => u.length > 0 && u.includes('.'));
+      if (urls.length === 0) throw new Error("No valid URLs found in input.");
+
+      const totalUrls = urls.length;
+      let allExtracted = [];
+
+      const mandatoryInstruction = urlSchema.trim()
+        ? `Extract EXACTLY these user-defined columns: ${urlSchema}.`
+        : `Determine the logical schema based on the website context.`;
+
+      const sysInstruct = `Act as an expert OSINT researcher and data extractor. Investigate the provided URL using Google Search and web scraping capabilities.
+      ${mandatoryInstruction}
+      Return a flat JSON object with the extracted details. Keep data clean and concise. DO NOT use nested objects.`;
+
+      const CONCURRENCY_LIMIT = 3;
+      for (let i = 0; i < totalUrls; i += CONCURRENCY_LIMIT) {
+        const batchPromises = [];
+        for (let j = 0; j < CONCURRENCY_LIMIT && i + j < totalUrls; j++) {
+          const targetUrl = urls[i + j];
+          setProgressMsg(`Scraping URL ${i + j + 1} of ${totalUrls}...`);
+
+          batchPromises.push(
+            callGeminiAPI(`Investigate and extract deep structural data for this specific URL: ${targetUrl}`, true, sysInstruct)
+              .then(data => {
+                let result = {};
+                if (Array.isArray(data)) result = data[0] || {};
+                else if (typeof data === 'object') result = data;
+
+                // Ensure the Source URL is always mapped back
+                return { "Source_URL": targetUrl, ...result };
+              })
+              .catch(err => {
+                console.warn(`URL failed: ${targetUrl}`, err);
+                return { "Source_URL": targetUrl, "Error": "Scraping failed or blocked" };
+              })
+          );
+        }
+
+        const results = await Promise.all(batchPromises);
+        allExtracted.push(...results);
+      }
+
+      if (allExtracted.length > 0) {
+        setOutputData(allExtracted);
+        setStatus('success');
+      } else {
+        throw new Error("Could not extract data from the provided URLs.");
+      }
+    } catch (err) {
+      setStatus('error');
+      setStatusMsg(err.message || "Failed to scrape URLs.");
+    }
+  };
+
+  const handleProcessVerify = async () => {
+    if (!verifyData.length) return;
+    setStatus('processing');
+
+    try {
+      const CHUNK_SIZE = 20; // Reduced to 20 for deep OSINT web-search accuracy per lead
+      let allVerified = [];
+      const totalBatches = Math.ceil(verifyData.length / CHUNK_SIZE);
+      const sysInstruct = `You are a Deep OSINT Lead Verification AI. Use Google Search to cross-reference and verify the accuracy of the provided leads.
+      Analyze each lead in the list. Return a JSON ARRAY of objects. Keep ALL original keys, and ADD these exactly: 
+      "_score" (integer 0-100 indicating overall validity/trustworthiness), 
+      "_status" (string: "Verified" or "Invalid"), 
+      "_emailVerified" (string: "Verified", "Invalid", or "Not Found"),
+      "_phoneVerified" (string: "Verified", "Invalid", or "Not Found"),
+      "_linkedinVerified" (string: "Verified", "Invalid", or "Not Found"),
+      "_instagramVerified" (string: "Verified", "Invalid", or "Not Found"),
+      "_issues" (array of strings detailing fake links, incorrect numbers, missing info, or mismatched domains).
+      If a field (e.g., Instagram) is missing in the original lead, mark its verified status as "Not Provided".`;
+      
+      // PRO FAST ENGINE: Concurrent chunk processing
+      const CONCURRENCY_LIMIT = 3;
+      
+      for (let i = 0; i < totalBatches; i += CONCURRENCY_LIMIT) {
+        const batchPromises = [];
+        
+        for (let j = 0; j < CONCURRENCY_LIMIT && i + j < totalBatches; j++) {
+          const batchIndex = i + j;
+          const batch = verifyData.slice(batchIndex * CHUNK_SIZE, (batchIndex + 1) * CHUNK_SIZE);
+          
+          setProgressMsg(`Deep verifying batches concurrently (${Math.min(i + CONCURRENCY_LIMIT, totalBatches)} of ${totalBatches})...`);
+          
+          batchPromises.push(
+            callGeminiAPI(`Deep search and verify these leads. Check if emails, phones, and links are real and match the entity:\n${JSON.stringify(batch)}`, true, sysInstruct)
+              .then(data => {
+                if (data && Array.isArray(data)) return data;
+                throw new Error("Invalid format returned");
+              })
+              .catch(batchErr => {
+                console.warn(`Batch ${batchIndex + 1} failed.`, batchErr);
+                // Fallback for failed batch to prevent data loss
+                return batch.map(b => ({...b, _score: 0, _status: "Error", _emailVerified: "Error", _issues: ["Verification AI timeout/error"]}));
+              })
+          );
+        }
+        
+        // Wait for up to 3 batches to finish simultaneously
+        const results = await Promise.all(batchPromises);
+        results.forEach(data => allVerified.push(...data));
+      }
+      
+      if (allVerified.length > 0) { 
+        setOutputData(allVerified); 
+        setStatus('success'); 
+      } else {
+        throw new Error("Verification process failed completely.");
+      }
+    } catch (err) { 
+      setStatus('error'); 
+      setStatusMsg("Verification encountered a fatal error."); 
+    }
+  };
+
+  // --- RENDER HELPERS ---
+
+  const renderTableHead = () => {
+    if (!outputData.length) return null;
+    let extractedKeys = new Set();
+    outputData.forEach(row => { Object.keys(row).forEach(k => { if (!k.startsWith('_')) extractedKeys.add(k); }); });
+    let baseKeys = Array.from(extractedKeys);
+    let keysToDisplay = activeTab === 'verify' ? ["_score", "_status", ...baseKeys, "_emailVerified", "_phoneVerified", "_linkedinVerified", "_instagramVerified", "_issues"] : baseKeys;
+
+    return (
+      <tr>
+        <th className="px-4 py-3 font-semibold text-slate-500 text-xs uppercase tracking-wider border-r border-slate-200 text-center w-12 bg-slate-100">#</th>
+        {keysToDisplay.map(k => (
+          <th 
+            key={k} 
+            className="px-4 py-3 font-semibold text-slate-600 text-xs uppercase tracking-wider whitespace-nowrap bg-slate-50 hover:bg-slate-100 transition-colors group select-none relative"
+          >
+            <div className="flex items-center justify-between gap-4">
+              <div className="flex items-center gap-1 cursor-pointer flex-1" onClick={() => handleSort(k)}>
+                {k.replace(/_/g, ' ')}
+                {sortConfig.key === k ? (
+                  sortConfig.direction === 'asc' ? <ArrowUp className="w-3 h-3 text-blue-600" /> : <ArrowDown className="w-3 h-3 text-blue-600" />
+                ) : (
+                  <ArrowUpDown className="w-3 h-3 text-slate-300 opacity-0 group-hover:opacity-100 transition-opacity" />
+                )}
+              </div>
+              
+              {!k.startsWith('_') && (
+                <button
+                  onClick={(e) => { 
+                    e.stopPropagation(); 
+                    const emptyCount = outputData.filter(r => !r[k] || String(r[k]).trim() === '' || r[k] === '-').length;
+                    if (emptyCount > 0) {
+                      setBulkFillModal({ column: k, count: emptyCount, instruction: `Search the web to find the ${k} for this entity.` });
+                    } else {
+                      alert("No empty cells in this column!");
+                    }
+                  }}
+                  className="opacity-0 group-hover:opacity-100 p-1 text-indigo-500 hover:text-white hover:bg-indigo-600 rounded transition-all bg-indigo-50 border border-indigo-200 shadow-sm"
+                  title={`Bulk AI Fill Empty Cells for ${k}`}
+                >
+                  <Wand2 className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          </th>
+        ))}
+      </tr>
+    );
+  };
+
+  const renderTableBody = () => {
+    if (!processedOutputData.length) return (
+      <tr>
+        <td colSpan="100%" className="p-8 text-center text-slate-400 font-medium">No results matched your search.</td>
+      </tr>
+    );
+
+    let extractedKeys = new Set();
+    outputData.forEach(row => { Object.keys(row).forEach(k => { if (!k.startsWith('_')) extractedKeys.add(k); }); });
+    let baseKeys = Array.from(extractedKeys);
+    let keysToDisplay = activeTab === 'verify' ? ["_score", "_status", ...baseKeys, "_emailVerified", "_phoneVerified", "_linkedinVerified", "_instagramVerified", "_issues"] : baseKeys;
+
+    return processedOutputData.map((row, idx) => (
+      <tr key={idx} className="hover:bg-blue-50/40 transition-colors group">
+        <td className="px-4 py-3 text-slate-400 text-center text-xs font-mono border-r border-slate-100 align-top group-hover:text-slate-600">{idx + 1}</td>
+        {keysToDisplay.map((k, colIdx) => {
+          let val = row[k] !== undefined && row[k] !== null ? String(row[k]) : '';
+          let isEmpty = val.trim() === '' || val === '-';
+          const originalIdx = outputData.indexOf(row);
+          const cellLoadingKey = `${originalIdx}-${k}`;
+          const isCellLoading = loadingCells[cellLoadingKey];
+
+          let content = <span title={val}>{val}</span>;
+
+          if (isCellLoading) {
+            content = <div className="flex items-center gap-1.5 text-indigo-600 font-bold text-[10px] uppercase tracking-wider"><Loader2 className="w-3.5 h-3.5 animate-spin"/> Searching</div>;
+          } else if (isEmpty && !k.startsWith('_')) {
+            content = (
+              <div className="flex items-center gap-2 w-full min-h-[20px]">
+                <button 
+                  onClick={() => setCellPromptModal({ rowIdx: originalIdx, columnName: k, rowData: row, instruction: `Search the web and find the ${k} for this entity.` })}
+                  className="px-1.5 py-0.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-600 rounded border border-indigo-200 shadow-sm flex items-center gap-1 transition-all opacity-80 hover:opacity-100"
+                  title={`Ask AI to web-search for this missing ${k}`}
+                >
+                  <Bot className="w-3 h-3" /> <span className="text-[9px] font-bold">Ask AI</span>
+                </button>
+              </div>
+            );
+          } else if (isEmpty) {
+            content = <span className="text-slate-300">-</span>;
+          } else if (k === '_score') {
+            const color = val >= 80 ? 'text-emerald-700 bg-emerald-100 border-emerald-200' : val >= 50 ? 'text-orange-700 bg-orange-100 border-orange-200' : 'text-red-700 bg-red-100 border-red-200';
+            content = <div className={`w-10 text-center py-1 rounded text-xs font-mono font-bold border ${color}`}>{val}</div>;
+          } else if (k === '_status') {
+            const isVerified = String(val).toLowerCase() === 'verified';
+            const badge = isVerified ? 'bg-emerald-100 text-emerald-700 border-emerald-200' : 'bg-red-100 text-red-700 border-red-200';
+            content = <span className={`px-2.5 py-1 text-[10px] uppercase tracking-wider font-bold rounded-full border ${badge}`}>{val}</span>;
+          } else if (k.includes('Verified') && k.startsWith('_')) {
+            if (val === 'Verified' || val === true || String(val).toLowerCase() === 'true') {
+              content = <span className="text-emerald-600 font-bold flex items-center gap-1"><CheckCircle className="w-3 h-3"/> Valid</span>;
+            } else if (val === 'Not Found') {
+              content = <span className="text-slate-400 font-medium">Not Found</span>;
+            } else if (val === 'Not Provided') {
+              content = <span className="text-slate-300">-</span>;
+            } else {
+              content = <span className="text-red-500 font-bold opacity-80 flex items-center gap-1"><AlertTriangle className="w-3 h-3"/> Invalid</span>;
+            }
+          } else if (k === '_issues') {
+            content = (val && val.length) ? <div className="flex flex-wrap gap-1">{val.map((iss, i) => <span key={i} className="text-orange-700 text-[10px] bg-orange-50 border border-orange-200 px-2 py-0.5 rounded break-words">{iss}</span>)}</div> : <span className="text-emerald-600 text-xs italic">Clean</span>;
+          } else if (k.toLowerCase().includes('category') || k.toLowerCase().includes('type')) {
+            content = val ? <span className="px-2 py-1 text-[10px] font-bold rounded bg-slate-100 text-slate-600 border border-slate-200">{val}</span> : '-';
+          } else if (k.toLowerCase() === 'url' || k.toLowerCase() === 'website' || k.toLowerCase().includes('link')) {
+            content = <a href={String(val).startsWith('http') ? val : 'https://'+val} target="_blank" rel="noreferrer" className="text-blue-600 hover:text-blue-800 hover:underline break-all transition-colors font-medium">{val}</a>;
+          }
+
+          return (
+            <td key={colIdx} className="px-4 py-3 text-slate-700 min-w-[140px] max-w-[320px] break-words whitespace-normal align-top text-sm">
+              {content}
+            </td>
+          );
+        })}
+      </tr>
+    ));
+  };
+
+
+  return (
+    <div className="min-h-screen bg-slate-100 p-4 md:p-6 font-sans text-slate-800">
+      <div className="max-w-7xl mx-auto space-y-6">
+        
+        {/* Header */}
+        <div className="bg-white p-5 rounded-2xl shadow-sm border border-slate-200 flex flex-col md:flex-row items-start md:items-center justify-between">
+          <div>
+            <h1 className="text-2xl font-bold flex items-center gap-3 text-slate-900">
+              <div className="w-9 h-9 bg-gradient-to-br from-blue-600 to-indigo-600 text-white rounded-xl flex items-center justify-center text-sm font-black tracking-tighter shadow-md">AI</div>
+              LeadIntel & Scraper Pro
+            </h1>
+            <p className="text-slate-500 mt-1 text-sm font-medium">Omni-Search, structure raw data, verify leads, and export seamlessly.</p>
+          </div>
+          <div className="mt-4 md:mt-0 flex gap-3">
+            <button onClick={handleClear} disabled={status === 'processing'} className="px-4 py-2.5 text-slate-600 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl text-sm font-semibold transition-all flex items-center gap-2 disabled:opacity-50">
+              <Trash2 className="w-4 h-4" /> Clear Space
+            </button>
+            <div className="flex rounded-xl overflow-hidden shadow-sm border border-slate-200">
+              <button onClick={() => handleDownload('csv')} disabled={status !== 'success'} className={`px-4 py-2.5 text-sm font-semibold transition-all flex items-center gap-2 ${status === 'success' ? 'bg-emerald-600 hover:bg-emerald-700 text-white' : 'bg-slate-100 text-slate-400 cursor-not-allowed'}`}>
+                <Download className="w-4 h-4" /> CSV
+              </button>
+              <button onClick={() => handleDownload('json')} disabled={status !== 'success'} className={`px-4 py-2.5 text-sm font-semibold transition-all flex items-center gap-2 border-l border-white/20 ${status === 'success' ? 'bg-emerald-700 hover:bg-emerald-800 text-white' : 'bg-slate-100 text-slate-400 cursor-not-allowed border-slate-300'}`}>
+                <FileJson className="w-4 h-4" /> JSON
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Tab Selector */}
+        <div className="flex gap-2 bg-slate-200/60 p-1.5 rounded-2xl w-fit flex-wrap border border-slate-200/80">
+          {[
+            { id: 'omni', icon: Microscope, label: 'Omni X-Ray Search' },
+            { id: 'raw', icon: FileJson, label: 'Data Structurer' },
+            { id: 'url', icon: Globe, label: 'Bulk URL Scraper' },
+            { id: 'verify', icon: ShieldCheck, label: 'Lead Verification' }
+          ].map(tab => (
+            <button
+              key={tab.id}
+              onClick={() => { if (status !== 'processing') setActiveTab(tab.id); }}
+              className={`px-4 py-2.5 rounded-xl font-semibold text-sm transition-all flex items-center gap-2 ${
+                activeTab === tab.id 
+                  ? "bg-white text-blue-700 shadow-sm border border-slate-200/50 scale-100" 
+                  : "text-slate-600 hover:text-slate-900 hover:bg-slate-200/50 scale-95 opacity-80"
+              }`}
+            >
+              <tab.icon className="w-4 h-4" /> {tab.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          
+          {/* LEFT PANEL: Inputs */}
+          <div className="lg:col-span-4 bg-white rounded-2xl shadow-sm border border-slate-200 flex flex-col h-[820px] overflow-hidden sticky top-6">
+            
+            <div className="p-4 border-b border-slate-100 flex justify-between items-center bg-slate-50/50">
+              <h2 className="font-semibold text-slate-800 flex items-center gap-2">
+                {activeTab === 'omni' && <><Microscope className="text-indigo-600 w-5 h-5" /> Omni Search Setup</>}
+                {activeTab === 'raw' && <><FileJson className="text-blue-600 w-5 h-5" /> Structure Data</>}
+                {activeTab === 'url' && <><Globe className="text-sky-600 w-5 h-5" /> Bulk URL Scrape</>}
+                {activeTab === 'verify' && <><ShieldCheck className="text-emerald-600 w-5 h-5" /> Verify Leads</>}
+              </h2>
+              {activeTab === 'raw' && (
+                <label className="cursor-pointer text-xs text-blue-700 hover:text-blue-800 font-bold flex items-center gap-1.5 bg-blue-50 hover:bg-blue-100 px-3 py-1.5 rounded-lg transition-colors border border-blue-200">
+                  <Upload className="w-3.5 h-3.5" /> Upload File
+                  <input type="file" accept=".csv,.tsv,.txt,.json" className="hidden" 
+                    onChange={(e) => {
+                      const file = e.target.files[0];
+                      if (!file) return;
+                      const reader = new FileReader();
+                      reader.onload = (ev) => { setRawData(ev.target.result); setStatus('idle'); };
+                      reader.readAsText(file);
+                      e.target.value = '';
+                    }} />
+                </label>
+              )}
+            </div>
+
+            <div className="p-5 flex-1 overflow-y-auto custom-scrollbar flex flex-col relative">
+              
+              {/* OMNI TAB */}
+              {activeTab === 'omni' && (
+                <div className="flex flex-col space-y-4">
+                  <div className="bg-indigo-50/50 border border-indigo-100 rounded-xl p-3.5 transition-all duration-300">
+                    <div className="flex items-center justify-between mb-2 cursor-pointer select-none" onClick={() => setShowJobAd(!showJobAd)}>
+                      <label className="text-xs font-bold text-indigo-700 flex items-center gap-1.5 cursor-pointer">
+                        <Wand2 className="w-3.5 h-3.5" /> AI Auto-Fill via Prompt
+                      </label>
+                      <ChevronDown className={`w-4 h-4 text-indigo-400 transition-transform ${showJobAd ? 'rotate-180' : ''}`} />
+                    </div>
+                    {showJobAd && (
+                      <div className="space-y-3 pt-1">
+                        <textarea 
+                          value={omniJobAd} onChange={(e) => setOmniJobAd(e.target.value)}
+                          placeholder="Describe your target... (e.g. 'I want to find dental clinics in Mumbai that do invisalign')" 
+                          className="w-full p-3 text-sm bg-white rounded-lg border border-indigo-200 outline-none focus:ring-2 focus:ring-indigo-400 min-h-[80px] placeholder-slate-400 resize-y"
+                        />
+                        <button onClick={handleParseJobAd} disabled={status === 'processing'} className="w-full text-xs font-bold bg-indigo-600 text-white py-2.5 rounded-lg shadow-sm hover:bg-indigo-700 flex items-center justify-center gap-2 disabled:opacity-50">
+                          <Sparkles className="w-3.5 h-3.5" /> Extract Criteria
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="space-y-4">
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-bold text-slate-600 uppercase tracking-wide">Target Platform</label>
+                      <select 
+                        value={omniPlatform} 
+                        onChange={(e) => {
+                          setOmniPlatform(e.target.value);
+                          setOmniPlatformType(e.target.options[e.target.selectedIndex].dataset.type);
+                        }} 
+                        className="w-full p-3 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-indigo-500 font-semibold text-slate-800 shadow-sm"
+                      >
+                        <optgroup label="Professional & Social">
+                          <option value="site:linkedin.com/in/" data-type="profile">LinkedIn (Profiles)</option>
+                          <option value="site:linkedin.com/company/" data-type="company">LinkedIn (Companies)</option>
+                          <option value="site:twitter.com" data-type="profile">Twitter / X</option>
+                          <option value="site:instagram.com" data-type="company">Instagram Business</option>
+                        </optgroup>
+                        <optgroup label="B2B Directories">
+                          <option value="site:crunchbase.com" data-type="company">Crunchbase</option>
+                          <option value="site:trustpilot.com" data-type="company">Trustpilot</option>
+                          <option value="site:justdial.com" data-type="local">Justdial</option>
+                        </optgroup>
+                        <optgroup label="Broad Search">
+                          <option value="auto-niche" data-type="auto-niche">🧠 AI Auto-Select Platforms</option>
+                          <option value="all" data-type="global">🌐 All of Google (Global)</option>
+                          <option value="custom" data-type="custom">🎯 Custom Domain</option>
+                        </optgroup>
+                        <optgroup label="Aggregators">
+                          <option value="ecommerce" data-type="mega">🛒 E-Commerce (Shopify, Amazon)</option>
+                          <option value="freelance" data-type="mega">💻 Freelance (Upwork, Fiverr)</option>
+                        </optgroup>
+                      </select>
+                    </div>
+
+                    {omniPlatformType === 'custom' && (
+                      <div className="space-y-1.5 animate-in slide-in-from-top-2 duration-200">
+                        <label className="text-xs font-bold text-indigo-700 uppercase tracking-wide">Website Domain *</label>
+                        <input type="text" value={omniDomain} onChange={e=>setOmniDomain(e.target.value)} placeholder="e.g. reddit.com" className="w-full p-3 bg-indigo-50/50 border border-indigo-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-indigo-500 font-mono shadow-inner" />
+                      </div>
+                    )}
+                    
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-bold text-slate-600 uppercase tracking-wide">Target Role / Topic *</label>
+                      <input type="text" value={omniRole} onChange={e=>setOmniRole(e.target.value)} placeholder="e.g. CEO OR Founder" className="w-full p-3 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm" />
+                    </div>
+                    
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-bold text-slate-600 uppercase tracking-wide">Location</label>
+                        <input type="text" value={omniLoc} onChange={e=>setOmniLoc(e.target.value)} placeholder="e.g. London" className="w-full p-3 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm" />
+                      </div>
+                      <div className="space-y-1.5">
+                        <label className="text-xs font-bold text-slate-600 uppercase tracking-wide">Must Include</label>
+                        <input type="text" value={omniInc} onChange={e=>setOmniInc(e.target.value)} placeholder="e.g. SaaS, Python" className="w-full p-3 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm" />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                        <label className="text-xs font-bold text-slate-600 uppercase tracking-wide">Exclude Keywords</label>
+                        <input type="text" value={omniExc} onChange={e=>setOmniExc(e.target.value)} placeholder="e.g. Intern, Assistant" className="w-full p-3 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm" />
+                    </div>
+
+                    {/* Advanced Dorks */}
+                    <div className="border border-slate-200 rounded-xl overflow-hidden mt-2">
+                      <div className="bg-slate-50 p-3 flex items-center justify-between cursor-pointer select-none" onClick={() => setShowAdv(!showAdv)}>
+                        <label className="text-xs font-bold text-slate-700 flex items-center gap-1.5 cursor-pointer"><Settings2 className="w-4 h-4 text-slate-500" /> Advanced Parameters</label>
+                        <ChevronDown className={`w-4 h-4 text-slate-400 transition-transform ${showAdv ? 'rotate-180' : ''}`} />
+                      </div>
+                      {showAdv && (
+                        <div className="p-3 bg-white grid grid-cols-1 gap-3 border-t border-slate-200">
+                          <div className="space-y-1">
+                              <label className="text-[10px] uppercase font-bold text-slate-500 tracking-wider">File Type</label>
+                              <select value={omniAdv.filetype} onChange={e=>setOmniAdv({...omniAdv, filetype: e.target.value})} className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs outline-none focus:ring-1 focus:ring-indigo-500">
+                                  <option value="">Any Format</option>
+                                  <option value="pdf">PDF Docs</option>
+                                  <option value="xls OR filetype:csv">Excel / CSV Lists</option>
+                              </select>
+                          </div>
+                          <div className="grid grid-cols-2 gap-3">
+                            <div className="space-y-1">
+                                <label className="text-[10px] uppercase font-bold text-slate-500 tracking-wider">In URL</label>
+                                <input type="text" value={omniAdv.inurl} onChange={e=>setOmniAdv({...omniAdv, inurl: e.target.value})} placeholder="e.g. contact" className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs outline-none focus:ring-1 focus:ring-indigo-500" />
+                            </div>
+                            <div className="space-y-1">
+                                <label className="text-[10px] uppercase font-bold text-slate-500 tracking-wider">In Title</label>
+                                <input type="text" value={omniAdv.intitle} onChange={e=>setOmniAdv({...omniAdv, intitle: e.target.value})} placeholder="e.g. Members" className="w-full p-2 bg-slate-50 border border-slate-200 rounded-lg text-xs outline-none focus:ring-1 focus:ring-indigo-500" />
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  
+                  {/* Actions */}
+                  <div className="pt-2 mt-auto">
+                    {!generatedQuery ? (
+                      <button onClick={handleGenerateQuery} disabled={status === 'processing'} className="w-full py-3.5 bg-slate-800 hover:bg-slate-900 text-white rounded-xl font-bold shadow-md flex items-center justify-center gap-2 transition-all active:scale-[0.98] disabled:opacity-70">
+                        {status === 'processing' ? <Loader2 className="w-5 h-5 animate-spin"/> : <Cpu className="w-5 h-5" />} Generate Search Query
+                      </button>
+                    ) : (
+                      <div className="flex flex-col gap-3 animate-in fade-in slide-in-from-bottom-2 duration-300">
+                        <div className="relative group">
+                          <textarea value={generatedQuery} readOnly className="w-full p-3 pr-16 bg-indigo-50/50 border border-indigo-200 rounded-xl text-xs font-mono text-indigo-800 break-all resize-none h-[80px] shadow-inner focus:outline-none focus:ring-2 focus:ring-indigo-500/50"></textarea>
+                          <div className="absolute top-2 right-2 flex flex-col gap-1">
+                            <button onClick={handleCopyQuery} className="p-1.5 text-indigo-500 hover:text-indigo-700 hover:bg-indigo-100 rounded-lg transition-colors" title="Copy Query">
+                              <Copy className="w-4 h-4"/>
+                            </button>
+                            <button onClick={() => setGeneratedQuery('')} className="p-1.5 text-indigo-400 hover:text-indigo-600 hover:bg-indigo-100 rounded-lg transition-colors" title="Reset Query">
+                              <Trash2 className="w-4 h-4"/>
+                            </button>
+                          </div>
+                        </div>
+                        
+                        <div className="grid grid-cols-2 gap-3">
+                          <button onClick={handleProcessOmniScrape} disabled={status === 'processing'} className="flex flex-col items-center justify-center p-3 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl shadow-md transition-all active:scale-[0.98] disabled:opacity-70 group gap-1">
+                            {status === 'processing' ? <Loader2 className="w-5 h-5 animate-spin"/> : <Bot className="w-5 h-5 group-hover:-translate-y-0.5 transition-transform" />}
+                            <span className="text-sm font-bold">Auto-Scrape</span>
+                            <span className="text-[9px] text-indigo-200 font-medium opacity-80">AI searches & extracts</span>
+                          </button>
+                          
+                          <button onClick={() => window.open(`https://www.google.com/search?q=${encodeURIComponent(generatedQuery)}`, '_blank')} disabled={status === 'processing'} className="flex flex-col items-center justify-center p-3 bg-white border-2 border-slate-200 hover:border-slate-300 hover:bg-slate-50 text-slate-700 rounded-xl shadow-sm transition-all active:scale-[0.98] disabled:opacity-70 gap-1 group">
+                            <Search className="w-5 h-5 text-blue-500 group-hover:-translate-y-0.5 transition-transform" />
+                            <span className="text-sm font-bold">Manual Search</span>
+                            <span className="text-[9px] text-slate-400 font-medium opacity-80">Open in Google Tab</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* RAW DATA TAB */}
+              {activeTab === 'raw' && (
+                <div className="flex-1 flex flex-col h-full space-y-4">
+                  <div className="text-sm text-slate-600 bg-blue-50 p-4 rounded-xl border border-blue-100 flex gap-3 items-start shadow-sm">
+                    <Zap className="w-5 h-5 text-blue-500 mt-0.5 shrink-0" />
+                    <div>
+                      <strong className="text-blue-800 font-bold block mb-1">Fast AI Structuring Engine</strong>
+                      <p className="text-slate-600 text-xs leading-relaxed">Paste unstructured text, bulk messy copies, or CSVs. The AI uses parallel processing to chunk the data and generate a clean tabular dataset instantly.</p>
+                    </div>
+                  </div>
+                  
+                  <div className="space-y-1.5 animate-in slide-in-from-top-2">
+                    <label className="text-xs font-bold text-slate-600 uppercase tracking-wide flex items-center gap-1.5">
+                      Target Schema <span className="text-blue-500 bg-blue-100 px-1.5 py-0.5 rounded text-[9px] font-black">PRO</span>
+                    </label>
+                    <input 
+                      type="text" 
+                      value={rawSchema}
+                      onChange={(e) => setRawSchema(e.target.value)}
+                      placeholder="e.g. Name, Email, Phone, Company (Leave blank for AI auto-detect)" 
+                      className="w-full p-3 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-blue-500 font-mono shadow-sm"
+                    />
+                  </div>
+
+                  <textarea 
+                    value={rawData}
+                    onChange={(e) => setRawData(e.target.value)}
+                    placeholder="Paste your raw text or messy data here..." 
+                    className="flex-1 w-full p-4 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none resize-none font-mono text-sm shadow-inner min-h-[300px]"
+                  />
+                  <button onClick={handleProcessRawData} disabled={status === 'processing' || !rawData.trim()} className="mt-auto w-full py-3.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold shadow-md flex items-center justify-center gap-2 transition-all active:scale-[0.98] disabled:opacity-50">
+                    {status === 'processing' ? <Loader2 className="w-5 h-5 animate-spin"/> : <Layers className="w-5 h-5" />} Structure Raw Data
+                  </button>
+                </div>
+              )}
+
+              {/* URL SCRAPER TAB */}
+              {activeTab === 'url' && (
+                <div className="flex-1 flex flex-col h-full space-y-4">
+                  <div className="text-sm text-sky-800 bg-sky-50 p-4 rounded-xl border border-sky-100 flex gap-3 items-start shadow-sm mb-2">
+                    <Globe className="w-5 h-5 text-sky-500 mt-0.5 shrink-0" />
+                    <div>
+                      <strong className="font-bold block mb-1">Universal Bulk Scraper</strong>
+                      <p className="text-sky-600 text-xs leading-relaxed">Paste multiple URLs (LinkedIn, Company sites, Socials). The AI searches and extracts structured data from all of them concurrently.</p>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5 animate-in slide-in-from-top-2">
+                    <label className="text-xs font-bold text-slate-600 uppercase tracking-wide flex items-center gap-1.5">
+                      Target Schema <span className="text-sky-500 bg-sky-100 px-1.5 py-0.5 rounded text-[9px] font-black">PRO</span>
+                    </label>
+                    <input
+                      type="text"
+                      value={urlSchema}
+                      onChange={(e) => setUrlSchema(e.target.value)}
+                      placeholder="e.g. Name, Industry, Revenue, Address (Leave blank for AI auto-detect)"
+                      className="w-full p-3 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-sky-500 font-mono shadow-sm"
+                    />
+                  </div>
+
+                  <div className="flex-1 flex flex-col relative">
+                    <textarea
+                      value={urlsInput}
+                      onChange={(e) => setUrlsInput(e.target.value)}
+                      placeholder="Paste URLs here (one per line or comma separated)...&#10;https://linkedin.com/in/john-doe&#10;https://stripe.com"
+                      className="flex-1 w-full p-4 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-sky-500 outline-none resize-none font-mono text-sm shadow-inner min-h-[300px]"
+                    />
+                    <label className="absolute top-3 right-3 cursor-pointer text-xs text-sky-700 hover:text-sky-800 font-bold flex items-center gap-1.5 bg-white shadow-sm border border-slate-200 px-3 py-1.5 rounded-lg transition-colors">
+                      <Upload className="w-3.5 h-3.5" /> Upload List
+                      <input type="file" accept=".txt,.csv" className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files[0];
+                          if (!file) return;
+                          const reader = new FileReader();
+                          reader.onload = (ev) => { 
+                            setUrlsInput(prev => prev ? prev + '\n' + ev.target.result : ev.target.result); 
+                            setStatus('idle'); 
+                          };
+                          reader.readAsText(file);
+                          e.target.value = '';
+                        }} />
+                    </label>
+                  </div>
+
+                  <button onClick={handleProcessUrls} disabled={status === 'processing' || !urlsInput.trim()} className="mt-auto w-full py-3.5 bg-sky-600 hover:bg-sky-700 text-white rounded-xl font-bold shadow-md flex items-center justify-center gap-2 transition-all active:scale-[0.98] disabled:opacity-50">
+                    {status === 'processing' ? <Loader2 className="w-5 h-5 animate-spin"/> : <Sparkles className="w-5 h-5" />} Scrape All URLs
+                  </button>
+                </div>
+              )}
+
+              {/* VERIFY TAB */}
+              {activeTab === 'verify' && (
+                <div className="flex-1 flex flex-col h-full relative">
+                  {verifyData.length === 0 ? (
+                    <div className="absolute inset-0 flex flex-col justify-center items-center p-6">
+                      <div 
+                        onClick={() => fileInputRef.current?.click()}
+                        className="w-full max-w-sm border-2 border-dashed border-emerald-200 rounded-3xl p-10 text-center bg-emerald-50/30 hover:bg-emerald-50 hover:border-emerald-300 transition-all cursor-pointer group shadow-sm"
+                      >
+                        <div className="w-16 h-16 bg-white rounded-full flex items-center justify-center mx-auto mb-4 shadow-sm text-emerald-500 group-hover:scale-110 transition-transform duration-300">
+                          <FileSpreadsheet className="w-8 h-8" />
+                        </div>
+                        <h3 className="font-bold text-slate-800 text-lg mb-1">Upload CSV List</h3>
+                        <p className="text-sm text-slate-500 font-medium">Deep OSINT verification for emails, phones & social links.</p>
+                        <input type="file" ref={fileInputRef} accept=".csv" className="hidden" onChange={(e) => {
+                          const file = e.target.files[0];
+                          if (!file) return;
+                          const reader = new FileReader();
+                          reader.onload = (ev) => { 
+                            const parsed = parseCSV(ev.target.result);
+                            if (parsed.length > 0) {
+                              setVerifyData(parsed); 
+                              setStatus('idle');
+                            }
+                          };
+                          reader.readAsText(file);
+                          e.target.value = '';
+                        }} />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex-1 flex flex-col h-full animate-in fade-in duration-300">
+                      <div className="bg-emerald-50 border border-emerald-100 rounded-xl p-4 flex justify-between items-center mb-4">
+                        <div>
+                          <h4 className="font-bold text-emerald-800 text-sm">Data Loaded</h4>
+                          <span className="text-xs font-medium text-emerald-600">{verifyData.length} records ready for processing</span>
+                        </div>
+                        <button onClick={() => setVerifyData([])} className="p-2 text-emerald-600 hover:bg-emerald-100 rounded-lg transition-colors">
+                          <Trash2 className="w-4 h-4"/>
+                        </button>
+                      </div>
+                      
+                      <div className="flex-1 border border-slate-200 rounded-xl overflow-hidden bg-slate-50 flex flex-col mb-4">
+                        <div className="bg-slate-100 px-3 py-2 border-b border-slate-200 text-xs font-bold text-slate-500 uppercase tracking-wider">Preview (First 3 rows)</div>
+                        <div className="p-3 overflow-y-auto text-xs font-mono text-slate-600 space-y-2 custom-scrollbar">
+                          {verifyData.slice(0, 3).map((row, i) => (
+                            <div key={i} className="bg-white p-2 border border-slate-100 rounded shadow-sm overflow-hidden text-ellipsis whitespace-nowrap">
+                              {JSON.stringify(row)}
+                            </div>
+                          ))}
+                          {verifyData.length > 3 && <div className="text-center text-slate-400 font-medium py-2">...and {verifyData.length - 3} more</div>}
+                        </div>
+                      </div>
+
+                      <button onClick={handleProcessVerify} disabled={status === 'processing'} className="mt-auto w-full py-4 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold shadow-md flex items-center justify-center gap-2 transition-all active:scale-[0.98] disabled:opacity-50">
+                        {status === 'processing' ? <Loader2 className="w-5 h-5 animate-spin"/> : <ShieldCheck className="w-5 h-5" />} Run AI Verification Batch
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+
+            </div>
+          </div>
+
+          {/* RIGHT PANEL: Output */}
+          <div className="lg:col-span-8 bg-white rounded-2xl shadow-sm border border-slate-200 flex flex-col h-[820px] overflow-hidden">
+            <div className="p-4 border-b border-slate-100 flex justify-between items-center bg-slate-50/50 z-20 gap-4">
+              <div className="flex items-center gap-3">
+                <h2 className="font-semibold text-slate-800 flex items-center gap-2">
+                  <Database className="text-slate-400 w-5 h-5" /> Output Data
+                </h2>
+                {status === 'success' && outputData.length > 0 && (
+                  <span className="text-xs font-bold text-emerald-700 bg-emerald-100 px-2.5 py-1 rounded-full flex items-center gap-1.5 border border-emerald-200 animate-in fade-in slide-in-from-left-2">
+                    <CheckCircle className="w-3.5 h-3.5" /> {processedOutputData.length} records
+                  </span>
+                )}
+              </div>
+
+              {/* Pro Feature: Global Table Search */}
+              {outputData.length > 0 && (
+                <div className="relative flex-1 max-w-sm animate-in fade-in">
+                  <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                  <input 
+                    type="text" 
+                    value={tableSearch}
+                    onChange={(e) => setTableSearch(e.target.value)}
+                    placeholder="Search in extracted data..." 
+                    className="w-full pl-9 pr-4 py-2 text-sm bg-white border border-slate-200 rounded-lg outline-none focus:ring-2 focus:ring-blue-500/50 shadow-sm transition-all"
+                  />
+                </div>
+              )}
+            </div>
+
+            <div className="flex-1 overflow-hidden relative flex flex-col bg-white">
+              {/* Idle State */}
+              {status === 'idle' && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center text-slate-400 p-8 text-center bg-slate-50/50">
+                  <div className="w-20 h-20 bg-slate-100 rounded-full flex items-center justify-center mb-4 border border-slate-200 shadow-sm">
+                    <Database className="w-10 h-10 text-slate-300" />
+                  </div>
+                  <h3 className="text-lg font-bold text-slate-600 mb-1">Awaiting Data</h3>
+                  <p className="text-sm text-slate-500 max-w-sm">Configure your parameters on the left and run a process to populate this table.</p>
+                </div>
+              )}
+
+              {/* Processing State */}
+              {status === 'processing' && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center bg-white/80 z-20 backdrop-blur-sm animate-in fade-in duration-300">
+                  <div className="bg-white p-8 rounded-2xl shadow-xl border border-slate-100 flex flex-col items-center text-center max-w-sm w-full">
+                    <div className="relative w-16 h-16 mb-6">
+                      <div className="absolute inset-0 border-4 border-slate-100 rounded-full"></div>
+                      <div className="absolute inset-0 border-4 border-blue-600 rounded-full border-t-transparent animate-spin"></div>
+                      <Bot className="absolute inset-0 m-auto w-6 h-6 text-blue-600 animate-pulse" />
+                    </div>
+                    <h3 className="text-lg font-bold text-slate-800 mb-2">Processing Data...</h3>
+                    <p className="text-sm font-medium text-blue-600 bg-blue-50 px-4 py-2 rounded-lg w-full">{progressMsg}</p>
+                  </div>
+                </div>
+              )}
+
+              {/* Error State */}
+              {status === 'error' && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center p-8 text-center bg-red-50/30 z-10 animate-in fade-in">
+                  <div className="w-16 h-16 bg-red-100 text-red-500 rounded-full flex items-center justify-center mb-4 border border-red-200">
+                    <AlertTriangle className="w-8 h-8" />
+                  </div>
+                  <h3 className="text-lg font-bold text-slate-800 mb-2">Processing Failed</h3>
+                  <p className="font-medium text-sm text-red-600 bg-red-50 border border-red-100 px-4 py-2 rounded-lg max-w-md">{statusMsg}</p>
+                  <button onClick={() => setStatus('idle')} className="mt-6 px-5 py-2 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg text-sm font-semibold text-slate-600 shadow-sm transition-colors">Dismiss</button>
+                </div>
+              )}
+
+              {/* Success Data Table */}
+              {status === 'success' && outputData.length > 0 && (
+                <div className="overflow-auto flex-1 custom-scrollbar w-full h-full animate-in fade-in duration-500">
+                  <table className="w-full text-left border-collapse text-sm">
+                    <thead className="bg-slate-50 sticky top-0 shadow-sm z-10 after:content-[''] after:absolute after:bottom-0 after:left-0 after:right-0 after:border-b after:border-slate-200">
+                      {renderTableHead()}
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 bg-white">
+                      {renderTableBody()}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+
+        </div>
+      </div>
+      
+      {/* Global Styles injected for custom scrollbars missing in inline React */}
+      <style dangerouslySetInnerHTML={{__html: `
+        .custom-scrollbar::-webkit-scrollbar { width: 6px; height: 6px; }
+        .custom-scrollbar::-webkit-scrollbar-track { background: transparent; }
+        .custom-scrollbar::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+        .custom-scrollbar::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+      `}} />
+
+      {/* Pro Cell AI Prompt Modal */}
+      {cellPromptModal && (
+        <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-in fade-in duration-200">
+          <div className="bg-white rounded-2xl shadow-xl w-full max-w-lg border border-slate-200 overflow-hidden">
+            <div className="p-4 border-b border-slate-100 bg-slate-50 flex justify-between items-center">
+              <h3 className="font-bold text-slate-800 flex items-center gap-2">
+                <Bot className="w-5 h-5 text-indigo-600" /> Ask AI to Fill Blank Cell
+              </h3>
+              <button onClick={() => setCellPromptModal(null)} className="text-slate-400 hover:text-slate-600 transition-colors p-1 rounded-md hover:bg-slate-200">
+                 <X className="w-5 h-5" />
+              </button>
+            </div>
+            
+            <div className="p-5 space-y-5">
+              <div className="flex items-center gap-3">
+                <label className="text-xs font-bold text-slate-500 uppercase tracking-wider">Target Column:</label>
+                <div className="text-sm font-bold text-indigo-700 bg-indigo-50 px-3 py-1 border border-indigo-100 rounded-lg">{cellPromptModal.columnName}</div>
+              </div>
+              
+              <div>
+                <label className="text-xs font-bold text-slate-500 uppercase tracking-wider mb-2 block">Context Data (What the AI knows)</label>
+                <div className="text-xs font-mono text-slate-600 bg-slate-50 p-3 rounded-lg border border-slate-200 max-h-32 overflow-y-auto custom-scrollbar">
+                  {Object.entries(cellPromptModal.rowData)
+                    .filter(([k, v]) => v && !k.startsWith('_'))
+                    .map(([k, v]) => (
+                      <div key={k} className="mb-1"><span className="font-bold text-slate-400">{k}:</span> {v}</div>
+                    ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-indigo-600 uppercase tracking-wider mb-2 block">Custom Web-Search Instructions</label>
+                <textarea 
+                  value={cellPromptModal.instruction}
+                  onChange={(e) => setCellPromptModal({...cellPromptModal, instruction: e.target.value})}
+                  className="w-full p-3 bg-white border border-indigo-200 rounded-xl text-sm outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm min-h-[80px]"
+                  placeholder="Tell the AI exactly what to search for on the web..."
+                />
+              </div>
+            </div>
+            
+            <div className="p-4 border-t border-slate-100 bg-slate-50 flex justify-end gap-3">
+              <button onClick={() => setCellPromptModal(null)} className="px-5 py-2.5 text-sm font-semibold text-slate-600 hover:bg-slate-200 rounded-xl transition-colors">Cancel</button>
+              <button 
+                onClick={() => handleAIFillCell(cellPromptModal.rowIdx, cellPromptModal.columnName, cellPromptModal.rowData, cellPromptModal.instruction)} 
+                className="px-5 py-2.5 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-sm flex items-center gap-2 transition-all active:scale-95"
+              >
+                <Search className="w-4 h-4" /> Search Web & Fill
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Pro Bulk Column AI Prompt Modal */}
+      {bulkFillModal && (
+        <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm z-50 flex items-center justify-center p-4 animate-in fade-in duration-200">
+          <div className="bg-white rounded-2xl shadow-xl w-full max-w-lg border border-slate-200 overflow-hidden">
+            <div className="p-4 border-b border-slate-100 bg-slate-50 flex justify-between items-center">
+              <h3 className="font-bold text-slate-800 flex items-center gap-2">
+                <Layers className="w-5 h-5 text-indigo-600" /> Bulk AI Fill Column
+              </h3>
+              <button onClick={() => setBulkFillModal(null)} className="text-slate-400 hover:text-slate-600 transition-colors p-1 rounded-md hover:bg-slate-200">
+                 <X className="w-5 h-5" />
+              </button>
+            </div>
+            
+            <div className="p-5 space-y-5">
+              <div className="flex items-center justify-between bg-indigo-50 border border-indigo-100 p-4 rounded-xl">
+                <div>
+                  <label className="text-[10px] font-bold text-indigo-400 uppercase tracking-wider block">Target Column</label>
+                  <div className="text-lg font-bold text-indigo-800">{bulkFillModal.column}</div>
+                </div>
+                <div className="text-right">
+                  <label className="text-[10px] font-bold text-indigo-400 uppercase tracking-wider block">Empty Cells Found</label>
+                  <div className="text-lg font-black text-indigo-600">{bulkFillModal.count}</div>
+                </div>
+              </div>
+
+              <div>
+                <label className="text-xs font-bold text-slate-600 uppercase tracking-wider mb-2 flex items-center gap-2">
+                  <Bot className="w-4 h-4 text-slate-400" /> Custom Instructions for AI
+                </label>
+                <textarea 
+                  value={bulkFillModal.instruction}
+                  onChange={(e) => setBulkFillModal({...bulkFillModal, instruction: e.target.value})}
+                  className="w-full p-3 bg-white border border-slate-300 rounded-xl text-sm outline-none focus:ring-2 focus:ring-indigo-500 shadow-sm min-h-[100px]"
+                  placeholder="Tell the AI what to search for (e.g. 'Find the support email address for this company')"
+                />
+                <p className="text-[10px] text-slate-500 mt-2 leading-relaxed">
+                  The AI will process all <strong className="text-slate-700">{bulkFillModal.count}</strong> empty cells in parallel using Google Search. It will read the other data in each row to understand context.
+                </p>
+              </div>
+            </div>
+            
+            <div className="p-4 border-t border-slate-100 bg-slate-50 flex justify-end gap-3">
+              <button onClick={() => setBulkFillModal(null)} className="px-5 py-2.5 text-sm font-semibold text-slate-600 hover:bg-slate-200 rounded-xl transition-colors">Cancel</button>
+              <button 
+                onClick={() => handleBulkFillColumn(bulkFillModal.column, bulkFillModal.instruction)} 
+                className="px-5 py-2.5 text-sm font-bold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-sm flex items-center gap-2 transition-all active:scale-95"
+              >
+                <Zap className="w-4 h-4" /> Start Bulk Fill
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+    </div>
+  );
+}
